@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>ESP32 Solar Car WebApp</title>
+  <style>
+    :root {
+      --bg: #0b0c0f;
+      --elev: #12141a;
+      --muted: #8188a0;
+      --fg: #e8ebf8;
+      --ok: #1abc9c;
+      --bad: #ff6b6b;
+      --acc: #6c8cff;
+    }
+    body {
+      font: 16px/1.5 system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      margin: 0;
+      padding: 20px;
+      overflow: hidden; /* prevent page scrolling */
+    }
+    h1 { margin: 0 0 12px; }
+    .card { background: var(--elev); border:1px solid #212738; border-radius: 16px; padding:16px; margin-bottom:12px; }
+    .row { display:flex; gap:16px; flex-wrap:wrap; align-items:flex-start; }
+    button { padding:10px 14px; border-radius:10px; border:1px solid #2a3142; background:#12141a; color:var(--fg); cursor:pointer; }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    button.active { background: var(--acc); color:#fff; border-color:#3b4dff; }
+    input[type="text"] { padding:10px 12px; border-radius:10px; border:1px solid #2a3142; background:#0f1220; color:var(--fg); min-width:260px; }
+    #status { padding:6px 10px; border-radius:999px; background:#eee; color:#000; }
+    #status.ok { background:#d4f8d4; }
+    #status.bad { background:#ffd9d9; }
+    #log { background:#0c0e14; border:1px solid #212738; border-radius:14px; padding:12px; min-height:160px; white-space:pre-wrap; color:#9ef; overflow-y:auto; }
+    .camwrap { border:1px solid #212738; border-radius:12px; overflow:hidden; background:#0c0e14; }
+    .camwrap img {
+      display:block;
+      width:400px;
+      height:400px;
+      transform: rotate(180deg); /* 🔄 Fixes upside-down camera */
+    }
+    .steerwrap { display:flex; flex-direction:column; gap:12px; }
+    .steerwrap button { font-size:18px; padding:12px 20px; }
+  </style>
+</head>
+<body>
+  <h1>ESP32 Solar Car Controller</h1>
+  <div class="row">
+    <span id="status">Disconnected</span>
+    <button id="connect">Connect</button>
+    <button id="disconnect" disabled>Disconnect</button>
+    <button id="clear">Clear Log</button>
+  </div>
+
+  <div class="card">
+    <b>Dual-Axis Tracking</b>
+    <div class="row">
+      <button id="trackOn" disabled>Track ('T')</button>
+      <button id="trackOff" disabled>Stop ('X')</button>
+    </div>
+  </div>
+
+  <div class="row">
+    <!-- Camera -->
+    <div class="card" style="flex:1;">
+      <b>Camera Stream</b>
+      <div class="row">
+        <input id="camUrl" type="text" value="http://192.168.137.177/stream" />
+        <button id="camStart">Start Stream</button>
+        <button id="camStop">Stop Stream</button>
+        <span id="camStatus" class="hint">stopped</span>
+      </div>
+      <div class="camwrap" style="margin-top:10px;">
+        <img id="camFeed" alt="Camera stream will appear here" />
+      </div>
+    </div>
+
+    <!-- Steering -->
+    <div class="card" style="flex:0 0 220px;">
+      <b>Steering Control</b>
+      <div class="steerwrap">
+        <button id="left">⬅ Left</button>
+        <button id="center">⬆ Center</button>
+        <button id="right">➡ Right</button>
+      </div>
+      <p class="hint">Keyboard: ← → for steering, ↑↓ for drive, Space = Center</p>
+    </div>
+  </div>
+
+  <div class="card">
+    <b>Log</b>
+    <pre id="log"></pre>
+  </div>
+
+  <script>
+    /* ===== BLE UUIDs ===== */
+    const SERVICE_UUID = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+    const RX_UUID = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+    const TX_UUID = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+
+    let device, server, service, rxChar, txChar;
+    let forwardActive = false;
+    let reverseActive = false;
+
+    const $ = sel => document.querySelector(sel);
+    const log = (...a)=> { $('#log').textContent += a.join(' ') + '\\n'; $('#log').scrollTop = $('#log').scrollHeight; };
+    const setStatus = (txt, cls='') => { const s=$('#status'); s.textContent=txt; s.className=cls; };
+
+    function setEnabled(on){
+      $('#disconnect').disabled = !on;
+      $('#trackOn').disabled = !on;
+      $('#trackOff').disabled = !on;
+      $('#left').disabled = !on;
+      $('#right').disabled = !on;
+      $('#center').disabled = !on;
+    }
+
+    async function connect(){
+      try{
+        setStatus('Scanning…');
+        device = await navigator.bluetooth.requestDevice({filters:[{namePrefix:'ESP32'}], optionalServices:[SERVICE_UUID]});
+        device.addEventListener('gattserverdisconnected', onDisconnected);
+        setStatus('Connecting…');
+        server = await device.gatt.connect();
+        service = await server.getPrimaryService(SERVICE_UUID);
+        rxChar = await service.getCharacteristic(RX_UUID);
+        txChar = await service.getCharacteristic(TX_UUID);
+        await txChar.startNotifications();
+
+        txChar.addEventListener('characteristicvaluechanged', e=>{
+          const text = new TextDecoder().decode(e.target.value);
+          log('ESP32:', text);
+        });
+
+        setEnabled(true);
+        setStatus(`Connected: ${device.name||'ESP32'}`,'ok');
+        log('Connected.');
+      }catch(e){
+        log('Error:', e.message||e);
+        setStatus('Disconnected','bad');
+      }
+    }
+
+    function onDisconnected(){
+      setEnabled(false);
+      setStatus('Disconnected','bad');
+      log('Disconnected.');
+      $('#trackOn').classList.remove('active');
+      $('#trackOff').classList.remove('active');
+    }
+
+    async function sendText(txt){
+      if(!rxChar) return;
+      const data = new TextEncoder().encode(txt);
+      await rxChar.writeValue(data);
+      log('Sent:', txt);
+    }
+
+    /* ===== Button actions ===== */
+    $('#connect').onclick = connect;
+    $('#disconnect').onclick = ()=> device?.gatt?.disconnect();
+    $('#clear').onclick = ()=> $('#log').textContent='';
+
+    $('#trackOn').onclick = ()=>{ sendText('TRACK_ON'); $('#trackOn').classList.add('active'); $('#trackOff').classList.remove('active'); };
+    $('#trackOff').onclick = ()=>{ sendText('TRACK_OFF'); $('#trackOff').classList.add('active'); $('#trackOn').classList.remove('active'); };
+
+    $('#left').onclick = ()=> sendText('LEFT');
+    $('#right').onclick = ()=> sendText('RIGHT');
+    $('#center').onclick = ()=> sendText('CENTER');
+
+    /* ===== Keyboard Control ===== */
+    document.addEventListener('keydown', e => {
+      if(["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"," "].includes(e.key)) e.preventDefault();
+      switch(e.key){
+        case "ArrowLeft": sendText("LEFT"); break;
+        case "ArrowRight": sendText("RIGHT"); break;
+        case " ": sendText("CENTER"); break;
+        case "ArrowUp":
+          if(!forwardActive){ forwardActive = true; sendText("FH"); }
+          break;
+        case "ArrowDown":
+          if(!reverseActive){ reverseActive = true; sendText("BH"); }
+          break;
+      }
+    });
+
+    document.addEventListener('keyup', e => {
+      if(["ArrowUp","ArrowDown"].includes(e.key)) e.preventDefault();
+      if(e.key === "ArrowUp" && forwardActive){ forwardActive = false; sendText("FR"); }
+      else if(e.key === "ArrowDown" && reverseActive){ reverseActive = false; sendText("BR"); }
+    });
+
+    /* ===== Camera ===== */
+    const camFeed = $('#camFeed'), camUrl = $('#camUrl'), camStatus = $('#camStatus');
+    $('#camStart').onclick = ()=>{ camFeed.src = camUrl.value; camStatus.textContent='playing'; };
+    $('#camStop').onclick = ()=>{ camFeed.src=''; camStatus.textContent='stopped'; };
+  </script>
+</body>
+</html>
